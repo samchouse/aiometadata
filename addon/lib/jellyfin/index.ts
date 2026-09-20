@@ -54,8 +54,12 @@ import { dashedGuid, encodeJellyfinId, normaliseJellyfinId, parseStremioId, stre
 import { canPlay, coalesce, defaultToOriginalAudio, fetchStreams, FULL_SUPPORT, isOriginalLanguage, playSupportOf, type PlaySupport, fileFor, languageCode, languageName, mediaSourceFor, normaliseStreamBase, forgetDuration, placeholderMediaSource, recallDuration, recallFailure, recallIssued, recallStreams, rememberDuration, rememberIssued, rememberFailure, rememberStreams, runtimeTicksFrom, streamClient, streamsState, streamUserAgent, toNotice, toPlayable, visualTagsOf, type StreamClient } from './streams';
 import { fetchAddonSubtitles, formatOf, pickStreamFirst, type PreferredLanguages, recallOffered, rememberOffered, subtitleBody, subtitleCodecFor, subtitleExtensionOf, subtitleFormatFor, subtitleLanguage, type SubtitleTrack } from './subtitles';
 import { subtitleLanguageName, subtitleMenuTitles } from './subtitles';
+<<<<<<< HEAD
 import { heldNextUp, memoNextUp, resumeSnapshot, resumeUserData } from './resume';
 import { withRowArt } from './rowArt';
+=======
+import { continueWatchingRows, heldNextUp, memoNextUp, resumeSnapshot, resumeUserData } from './resume';
+>>>>>>> abe7176 (feat(jellyfin): improve aliases, upcoming, and resume)
 import { animeSequels } from './sequels';
 import { listSeasonFingerprints, saveSeasonFingerprint } from './fingerprints';
 import { isAnimeTitle, showIdentity } from './canonicalIds';
@@ -3500,13 +3504,13 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     };
     const included = typesOf(req.query.IncludeItemTypes ?? req.query.includeItemTypes);
     const leftOut = typesOf(req.query.ExcludeItemTypes ?? req.query.excludeItemTypes);
-    const rows = (await resumeSnapshot(userUUID, config))
+    const rows = continueWatchingRows((await resumeSnapshot(userUUID, config))
       .filter((row) => row.kind === 'movie' || !watched.dropped.has(row.metaId))
       .filter((row) => !animeOnly || isAnimeTitle(row.metaId, row.kind === 'movie' ? 'movie' : 'series'))
       .filter((row) => {
         const type = row.kind === 'movie' ? 'Movie' : 'Episode';
         return (!included || included.has(type)) && !leftOut?.has(type);
-      });
+      }));
     if (!rows.length) {
       res.json(itemList([], 0, startIndex));
       return;
@@ -4159,6 +4163,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       if (keepsAnimeOnly(config) && !isAnimeTitle(String(meta.id), 'movie')) return;
       if (byHome) item.PremiereDate = new Date(at).toISOString();
       seen.add(item.Id);
+      item.UserData = { ...item.UserData, IsFavorite: true };
       films.push(item);
     };
     const watchlists = (await getCatalogs(userUUID, config)).filter(
