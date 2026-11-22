@@ -275,6 +275,8 @@ export interface NotificationLink {
 }
 
 export interface AppConfig {
+  /** Whether the public Stremio install, catalog and metadata routes are enabled. */
+  stremioAccessEnabled?: boolean;
   language: string;
   addonName: string;
   includeAdult: boolean;
