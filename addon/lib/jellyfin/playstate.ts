@@ -7,7 +7,7 @@ import redis from '../redisClient';
 import { dashedGuid, decodeJellyfinId, encodeJellyfinId, normaliseJellyfinId, parseStremioId, stremioIdFor } from './ids';
 import { mapWithConcurrency } from '../../utils/concurrency';
 import { fetchMeta } from './items';
-import { upsertPlaystateEverywhere } from './aliases';
+import { getPlaystatesAcross, upsertPlaystateEverywhere } from './aliases';
 import { PLAY_SOURCES, type PlaySourceId } from '../playSources';
 import type { Descriptor } from './idsCodec';
 import { playCountOf } from './dto';
@@ -804,19 +804,29 @@ async function markItems(
   const played = event === 'played';
   const itemId = marked.metaId ?? marked.ids[0];
   const tells = relaysToTrackers(config, source);
-  const sessions = (await mapWithConcurrency(marked.ids, 8, async (id: string) => {
+  const resolved = (await mapWithConcurrency(marked.ids, 8, async (id: string) => {
     const session = await resolveSession(userUUID, id, marked.meta);
     if (!session) {
       logger.debug(`No playable session for ${id}`);
       return null;
     }
+    const prior = tells && !(played && at !== null)
+      ? (await getPlaystatesAcross(userUUID, [session.videoId], profile, config).catch(() => new Map())).get(session.videoId)
+      : null;
+    const changed = !tells
+      ? false
+      : played
+        ? at !== null || !(prior && Number(prior.played) === 1 && !(Number(prior.position_ms) > 0))
+        : Boolean(prior && (Number(prior.played) === 1 || Number(prior.position_ms) > 0));
     const key = `${userUUID}:${profile}:${id}`;
     // A session still open when the title is marked was watched to here, so the mark dates a viewing.
     const viewed = played && Boolean((await getPosition(key))?.marked);
     if (!viewed) deletePosition(key);
     await writePlaystate(userUUID, profile, session, event, 0, played, false, viewed, at);
-    return session;
-  })).filter((s): s is ResolvedSession => s !== null);
+    return { session, changed };
+  })).filter((entry): entry is { session: ResolvedSession; changed: boolean } => entry !== null);
+  const sessions = resolved.map((entry) => entry.session);
+  const trackerSessions = resolved.filter((entry) => entry.changed).map((entry) => entry.session);
 
   // Every row is written before anything is dropped or a client told, so none reads half a season.
   const { forgetOwnWatches, invalidateResume } = require('./resume');
@@ -834,7 +844,7 @@ async function markItems(
     undropOnWatch(userUUID, config, sessions.filter((session) => session.descriptor.k === 'episode').map((session) => session.descriptor.i));
     require('./watchlist').leaveWatchlistOnWatch(userUUID, config, sessions.map((session) => session.descriptor));
   }
-  if (!tells) return;
+  if (!tells || !trackerSessions.length) return;
   // A season or series goes to the trackers as one batch, not an event per episode.
   if (marked.scope) {
     const { handlePlaybackReport } = require('../playbackHandler');
@@ -842,15 +852,15 @@ async function markItems(
       scope: marked.scope,
       event,
       metaId: marked.metaId,
-      videos: sessions.map((session) => ({ videoId: session.videoId })),
+      videos: trackerSessions.map((session) => ({ videoId: session.videoId })),
       ...(at ? { at: Math.floor(at / 1000) } : {}),
     }, config, userUUID).catch((error: any) => logger.debug(`Mark report failed for ${itemId}: ${error?.message || error}`));
     return;
   }
   const { applyLocalWatch } = require('./watched');
-  mapWithConcurrency(sessions, 3, (session: ResolvedSession) => tellTrackers(userUUID, config, session, event, 0, played, false, null, at))
+  mapWithConcurrency(trackerSessions, 3, (session: ResolvedSession) => tellTrackers(userUUID, config, session, event, 0, played, false, null, at))
     .then(async () => {
-      for (const session of sessions) {
+      for (const session of trackerSessions) {
         await applyLocalWatch(config, {
           videoId: session.videoId,
           metaId: session.descriptor.i,
@@ -1055,9 +1065,11 @@ export async function recordWatchRemoval(req: any, itemId: string, at: number): 
   const profile = profileKey(config);
   const spellings = [session.videoId, ...session.aliases, ...(await videoIdAliases(session.videoId, config).catch(() => [] as string[]))];
   const runtimeMs = session.runtimeMs ?? 0;
-  const sameViewing = runtimeMs > 0 ? runtimeMs : envInt('JELLYFIN_REWATCH_MIN_GAP_MINUTES', 10, 0) * 60_000;
+  // Match the title history's rewatch grouping so a viewing shown there can
+  // also be selected for removal here.
+  const sameViewing = rewatchGapMs(runtimeMs);
   const database: any = require('../database');
-  const { removed, latestBefore, latestAfter } = await database.removeWatch(userUUID, profile, spellings, at, Math.max(sameViewing, 60_000));
+  const { removed, latestBefore, latestAfter } = await database.removeWatch(userUUID, profile, spellings, at, sameViewing);
   if (!removed) return false;
 
   const { invalidateResume } = require('./resume');

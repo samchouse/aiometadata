@@ -101,7 +101,7 @@ const planMs = () => envInt('JELLYFIN_COPY_PLAN_MINUTES', 10, 1) * 60 * 1000;
 // A plan is reused only while fresh, so it is not kept past that either.
 const plans = new LRUCache<string, CopyPlan | MarkCopyPlan>({ max: 200, ttl: planMs(), ttlAutopurge: true });
 // A plan for the history here depends on which profiles it fills.
-const planKey = (userUUID: string, from: CopySide, to: CopySide, since: number, what: CopyWhat = 'watches', retry = false) => `${userUUID}|${from.key}|${to.key}|${since}|${what}|${retry}${to.key === HERE ? `|${[...from.keys].sort().join(',')}` : ''}`;
+const planKey = (userUUID: string, from: CopySide, to: CopySide, since: number, what: CopyWhat = 'watches', retry = false) => `${userUUID}|${from.key}|${to.key}|${since}|${what}|${retry}${from.key === HERE || to.key === HERE ? `|${[...from.keys].sort().join(',')}` : ''}`;
 const fresh = (plan: { checkedAt: number } | undefined) => plan && Date.now() - plan.checkedAt < planMs();
 
 async function readFresh(side: CopySide): Promise<void> {
@@ -128,11 +128,50 @@ export async function planMarkCopy(userUUID: string, what: Mark, from: CopySide,
   return plan;
 }
 
+async function hereViewings(userUUID: string, from: CopySide, to: CopySide, since: number, aliasConfig: any): Promise<{ viewings: Viewing[]; excluded: number }> {
+  const { groupBySpelling } = require('./aliases');
+  const { movieSpellings } = require('./watched');
+  const byMoment = new Map<string, any[]>();
+  for (const profile of from.keys) {
+    for (const row of await database.listWatchesBetween(userUUID, profile, since, Number.MAX_SAFE_INTEGER)) {
+      const key = `${profile}|${row.watched_at}`;
+      const list = byMoment.get(key) ?? [];
+      list.push({ video_id: row.video_id, last_played_at: row.watched_at, origin: row.origin, profile });
+      byMoment.set(key, list);
+    }
+  }
+  const viewings: Viewing[] = [];
+  let excluded = 0;
+  for (const moment of byMoment.values()) {
+    for (const group of await groupBySpelling(moment, aliasConfig)) {
+      const ids: string[] = group.map((row: any) => String(row.video_id));
+      const base = new Set<string>(ids);
+      for (const id of ids) {
+        for (const alias of await videoIdAliases(id, aliasConfig).catch(() => [] as string[])) base.add(alias);
+      }
+      const viewing = viewingOf('', Number(group[0].last_played_at) || 0, [...base]);
+      if (!viewing) continue;
+      if (viewing.kind === 'movie') {
+        for (const id of [...base]) for (const more of await movieSpellings(id, to.scoped)) base.add(more);
+        viewing.ids = [...base];
+      }
+      const listed = asListed(to.service, viewing);
+      if (!belongsOn(to.service, listed, to.scoped)) {
+        excluded += 1;
+        continue;
+      }
+      viewings.push(listed);
+    }
+  }
+  return { viewings, excluded };
+}
+
 export async function planCopy(userUUID: string, from: CopySide, to: CopySide, since: number, again = false, retry = false): Promise<CopyPlan> {
   const key = planKey(userUUID, from, to, since, 'watches', retry);
   const held = plans.get(key) as CopyPlan | undefined;
   if (held && !again && fresh(held)) return held;
-  await readFresh(from);
+  const fromHere = from.key === HERE;
+  if (!fromHere) await readFresh(from);
   if (to.key === HERE) {
     await require('./watched').indexedSnapshot(from.service, from.credential, from.scoped);
     const home: CopyPlan = { items: await planHome(userUUID, from, since), excluded: 0, blocked: { noId: 0, refused: 0 }, checkedAt: Date.now() };
@@ -142,7 +181,7 @@ export async function planCopy(userUUID: string, from: CopySide, to: CopySide, s
   await readFresh(to);
   const { indexedSnapshot, watchedAmong, movieSpellings } = require('./watched');
   const aliasConfig = await aliasConfigFor(userUUID);
-  if (tmdbNumbered(from.service) && tmdbNumbered(to.service)) {
+  if (!fromHere && tmdbNumbered(from.service) && tmdbNumbered(to.service)) {
     const target = await indexedSnapshot(to.service, to.credential, to.scoped);
     const { shouldTrackServiceMediaType } = require('../watchTracking');
     const recent = (await nativeEntries(from.service, from.credential, from.scoped)).filter((item) => !since || (item.at ?? 0) >= since);
@@ -175,22 +214,28 @@ export async function planCopy(userUUID: string, from: CopySide, to: CopySide, s
     plans.set(key, plan, { ttl: planMs() });
     return plan;
   }
-  await indexedSnapshot(from.service, from.credential, from.scoped);
+  if (!fromHere) await indexedSnapshot(from.service, from.credential, from.scoped);
   const target = await indexedSnapshot(to.service, to.credential, to.scoped);
-  const rows: any[] = await database.watchIndexSince(from.key, since);
   const viewings: Viewing[] = [];
   let excluded = 0;
-  for (const row of rows) {
-    const ids = [String(row.video_id), ...(await videoIdAliases(String(row.video_id), aliasConfig).catch(() => [] as string[]))];
-    if (row.kind === 'movie') ids.push(...(await movieSpellings(String(row.video_id), from.scoped)));
-    const viewing = viewingOf('', Number(row.at) || 0, [...new Set(ids)]);
-    if (!viewing) continue;
-    const listed = asListed(to.service, viewing);
-    if (!belongsOn(to.service, listed, to.scoped)) {
-      excluded += 1;
-      continue;
+  if (fromHere) {
+    const local = await hereViewings(userUUID, from, to, since, aliasConfig);
+    viewings.push(...local.viewings);
+    excluded = local.excluded;
+  } else {
+    const rows: any[] = await database.watchIndexSince(from.key, since);
+    for (const row of rows) {
+      const ids = [String(row.video_id), ...(await videoIdAliases(String(row.video_id), aliasConfig).catch(() => [] as string[]))];
+      if (row.kind === 'movie') ids.push(...(await movieSpellings(String(row.video_id), from.scoped)));
+      const viewing = viewingOf('', Number(row.at) || 0, [...new Set(ids)]);
+      if (!viewing) continue;
+      const listed = asListed(to.service, viewing);
+      if (!belongsOn(to.service, listed, to.scoped)) {
+        excluded += 1;
+        continue;
+      }
+      viewings.push(listed);
     }
-    viewings.push(listed);
   }
   const { pendingWatches } = require('../trackerOutbox');
   const waiting = new Set<string>((await pendingWatches(to.service, to.credential).catch(() => [])).filter((p: any) => p.played).map((p: any) => String(p.videoId)));
@@ -211,7 +256,7 @@ export async function planCopy(userUUID: string, from: CopySide, to: CopySide, s
     const spelled = trackerOf(to.service)?.watchesHeld;
     const held = tmdbNumbered(to.service) ? await nativeHeld(to.service, to.credential) : spelled ? await spelled.read(to.credential) : null;
     const keysOf = spelled ? spelled.keys : targetKeys;
-    const ownTmdb = spelled && tmdbNumbered(from.service) ? await tmdbAliases(from.service, from.credential) : null;
+    const ownTmdb = spelled && !fromHere && tmdbNumbered(from.service) ? await tmdbAliases(from.service, from.credential) : null;
     const heldAsSpelled = (v: Viewing) => Boolean(spelled) && held !== null && sent(v).ids.some((id) => held.has(id) || held.has(ownTmdb?.get(id) ?? ''));
     const tried = await triedBefore(userUUID, from, to, 'watches', retry);
     const asItem = (v: Viewing): CopyItem => ({ ids: v.ids, kind: v.kind, metaId: v.metaId, season: v.season, episode: v.episode, at: v.at > 0 ? v.at : null });
@@ -345,6 +390,7 @@ function sourceCredential(stored: any, job: any): string | undefined {
 }
 
 async function bringHome(userUUID: string, job: any, items: CopyItem[], config: any, stored: any): Promise<void> {
+  if (job.from_service === HERE) return;
   const fromCredential = sourceCredential(stored, job);
   if (!fromCredential) return;
   const dated = items.filter((item) => item.at);
@@ -441,7 +487,7 @@ async function step(id: number): Promise<void> {
       profile: job.profile,
       op: 'copy',
       video: what === 'watches' ? spellingFor(job.to_service, items[0].ids) : markVideo(items[0]),
-      detail: { verb: `Copied ${outcome.sent} ${outcome.sent === 1 ? one : many} from ${trackerName(job.from_service)}`, count: outcome.sent },
+      detail: { verb: `Copied ${outcome.sent} ${outcome.sent === 1 ? one : many} from ${job.from_service === HERE ? 'this server' : trackerName(job.from_service)}`, count: outcome.sent },
     });
   }
   if (cursor >= job.total) await finish({ ...job, cursor });

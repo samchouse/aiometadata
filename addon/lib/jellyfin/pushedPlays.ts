@@ -50,11 +50,29 @@ export async function acceptPushedEvent(event: {
   source: PlaySourceId;
 }): Promise<PlaybackOutcome> {
   const { userUUID, viewer, type, id } = event;
-  const { handlePlaybackReport, viewerScope } = require('../playbackHandler');
+  const { handlePlaybackReport } = require('../playbackHandler');
   const { accountOwner } = require('../accounts');
-  const body = await runAsAccountOwner(accountOwner(viewer), () => withCreditsVerdict(userUUID, viewer, type, id, event.body));
+  const { getPlaystatesAcross } = require('./aliases');
+  const { profileKey } = require('./profiles');
+  let body = await runAsAccountOwner(accountOwner(viewer), () => withCreditsVerdict(userUUID, viewer, type, id, event.body));
+  if (body?.event === 'played' && !body?.at) {
+    const profile = profileKey(viewer);
+    const alreadyPlayed = (row: any) => Boolean(row && Number(row.played) === 1 && !(Number(row.position_ms) > 0));
+    if ((body.scope === 'season' || body.scope === 'series') && Array.isArray(body.videos)) {
+      const ids = body.videos.map((v: any) => v?.videoId).filter((v: unknown): v is string => typeof v === 'string' && v.length > 0);
+      const states = ids.length ? await getPlaystatesAcross(userUUID, ids, profile, viewer).catch(() => new Map()) : new Map();
+      const kept = body.videos.filter((v: any) => typeof v?.videoId !== 'string' || !alreadyPlayed(states.get(v.videoId)));
+      if (!kept.length) return { status: 204 };
+      if (kept.length !== body.videos.length) body = { ...body, videos: kept };
+    } else if (!body.scope) {
+      const videoId = typeof body.videoId === 'string' && body.videoId ? body.videoId : id;
+      const states = await getPlaystatesAcross(userUUID, [videoId], profile, viewer).catch(() => new Map());
+      if (alreadyPlayed(states.get(videoId))) return { status: 204 };
+    }
+  }
   const outcome: PlaybackOutcome = await runAsAccountOwner(accountOwner(viewer), () => handlePlaybackReport(type, id, body, viewer, userUUID));
   if (outcome.accepted) {
+    const { viewerScope } = require('../playbackHandler');
     recordPushedEvent(userUUID, event.profileId, viewerScope(userUUID, viewer), event.client, event.source, type, id, body)
       .catch((error) => require('consola').error(`[Playback] Recording ${type}/${id} here failed: ${error.message}`));
   }

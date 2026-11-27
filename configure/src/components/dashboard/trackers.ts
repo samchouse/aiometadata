@@ -29,7 +29,7 @@ export function useTrackers(): Trackers {
       name,
       inline: (id) => (id === HERE ? "your history here" : name(id)),
       animeOnly: (id) => byId.get(id)?.animeOnly === true,
-      copiesFrom: (id, what) => (what === "watches" ? byId.get(id)?.datedHistory === true : byId.get(id)?.marks.from.includes(what) === true),
+      copiesFrom: (id, what) => (id === HERE ? what === "watches" : what === "watches" ? byId.get(id)?.datedHistory === true : byId.get(id)?.marks.from.includes(what) === true),
       copiesTo: (id, what) => (id === HERE ? what === "watches" : what === "watches" ? byId.has(id) : byId.get(id)?.marks.to.includes(what) === true),
     };
   }, [data]);

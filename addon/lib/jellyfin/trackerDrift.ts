@@ -278,7 +278,12 @@ export async function driftFor(userUUID: string, source: DriftSource): Promise<D
       }));
     }
     const states = await statesFor(userUUID, viewings);
-    return viewings.filter((v) => v.ids.some((id) => Number(states.get(`${v.profile}|${id}`)?.played) === 1));
+    const byProfile = new Map<string, Set<string>>();
+    for (const profile of new Set(viewings.map((v) => v.profile))) {
+      const ids = [...new Set(viewings.filter((v) => v.profile === profile).flatMap((v) => v.ids))];
+      byProfile.set(profile, new Set((await database.listWatchesFor(userUUID, profile, ids)).map((row: any) => String(row.video_id))));
+    }
+    return viewings.filter((v) => v.ids.some((id) => byProfile.get(v.profile)?.has(id) || Number(states.get(`${v.profile}|${id}`)?.played) === 1));
   };
   const own = await missingFrom(mine);
   const { judged, matched, held, spelled, heldElsewhere, sentAs, heldAsSent } = own;
